@@ -79,6 +79,71 @@ The app's Export menu writes machine files only. To get an SVG:
 zigzag centres any design on its hoop when it opens one, whatever the SVG's
 coordinates.
 
+## Sewing in the threads someone has (thread lists)
+
+A thread list is a JSON file of the spools on the shelf. Both apps can be held
+to it, because the converter does the matching:
+
+```
+{"name": "Hackspace", "threads": [
+  {"no": "1394", "drawer": "bottom", "brother": "027", "note": "Fresh Green"},
+  {"no": "0881", "drawer": "bottom", "hex": "#a8deeb"},
+  {"no": "1399", "drawer": "bottom", "note": "semi strong green"}]}
+```
+
+- **A spool's colour** is its `hex`, or else its `brother` match's colour.
+  The `brother` match is a Brother Embroidery thread number, as on the Skitch
+  and in zigzag's thread names. The chart comes from zigzag, which took it from
+  Respira. A spool with neither isn't matched yet: ask the user for its Brother
+  match, a measured hex, or both.
+- **`threads LIST [design]`** reports which spool each colour of a design
+  would sew in, with its drawer and CIEDE2000 distance, and lists the spools
+  still without a colour. It changes nothing; run it first and show the user.
+- **`to-stitchslop … --threads LIST` and `to-svg … --threads LIST`** sew each
+  colour in its nearest spool: the thread and gradient stops alike, noted on
+  the object as `x-thread`.
+  - **Too far to match:** a colour further than `--max-delta-e` from every
+    spool (default 12) is left as it is and reported, never forced onto a
+    poor match.
+  - **In Stitch Slop:** the spool's colour arrives as a hex. Stitch Slop's
+    chart is Isacord only, so its run sheet reads "Unspecified" and the spool
+    number is in the converter's report.
+  - **In zigzag:** zigzag names each colour by its nearest Brother thread,
+    which for a spool matched by `brother` is that match.
+- **Never mark another brand's spools owned** with `palette.owned`. Those are
+  Isacord codes, and marking them would claim spools the user doesn't have.
+
+### Measuring spools with a webcam
+
+```
+python3 -I "${CLAUDE_SKILL_DIR}/thread_capture.py" --threads LIST [--port 8765]
+```
+
+This serves a page on `http://127.0.0.1:PORT` and opens it. Chrome allows a
+localhost page the webcam and speech recognition; an artifact page gets
+neither.
+- **Calibrate first:** the user snaps known references in a sampling ring, to
+  correct the camera's colour response. White paper and a grey card set the
+  white balance. Four or more colours (an X-Rite ColorChecker, LEGO bricks, or
+  any colour the user types in) fit a colour matrix. The page shows the error
+  left on each reference.
+- **Then measure:** the user says a spool's number aloud while showing it
+  ("zero eight eight one", "white", "snap", "next", "redo"), or clicks a row and
+  presses Space.
+- **What each snap writes**, at once, into LIST:
+  - the corrected `hex`, with the nearest Brother as `brother_nearest`;
+  - `confidence: high` when calibrated, else `medium`;
+  - a `measured` record: the raw camera colour, the calibration, and the colour
+    the spool had before.
+- **Safety copies:** the first write of a run copies the list to `LIST.bak`. A
+  photo of each spool goes in `LIST-photos/`.
+- **Who can write:** the server binds to 127.0.0.1 and accepts writes only from
+  the page it served.
+
+Pantone matching isn't offered: Pantone's colour data is licensed. The page
+names the nearest Brother thread, and the converter uses the measured colour
+itself.
+
 ## How zigzag reads a shape (and so does the converter)
 
 - **Tokens:** the id is split on spaces, `_`, `,` and `;`, after Illustrator's
@@ -113,6 +178,8 @@ coordinates.
 | `applique` | its satin cover only (reported; add the placement line and stops in the app) |
 | `cross`, `tartan`, `motif` | `tatami` (reported) |
 | `manual`, `skip` | a run; `skip` also hidden (not sewn) |
+| no `a=` on a fill | `angleDeg: 0`: zigzag's unset fill angle is a fixed 0 (its `FILL_ANGLE`), where Stitch Slop would pick its own. The way back doesn't write it into an id that never had it |
+| header `overlaps` (on unless `0`) | each tatami's `removeOverlaps`: cut away under fills sewn after it, as zigzag does. In Stitch Slop this can cost stitches where a thin cover splits a fill; `problems.list` says where |
 | `a=` | `angleDeg`, brought into 0–180. Both apps turn the same way: positive is clockwise on screen (checked in zigzag's code and by a render in the app) |
 | `s=` | `rowSpacingMm` (tatami, contour), `spacingMm` (satins, meander) |
 | `l=` | `stitchLengthMm` |
@@ -128,7 +195,7 @@ coordinates.
 | header `hoop=` | the hoop |
 
 **Kept, not mapped.** These are reported and carried in `x-zigzag` keys:
-- the header's `fabric`, `overlaps`, `hat`, `blend`, `oversewn`, `machine` and `chats`;
+- the header's `fabric`, `hat`, `blend`, `oversewn`, `machine` and `chats`;
 - each shape's `data-zigzag-prompt`;
 - zigzag-only settings: `lean`, `style`, `cut`, `mitred`, `overlap`, `rails`,
   `split`, `ss`, `spiral`, `fade`, `colors`, `sett`, `cell`, `motif`, `tile`,

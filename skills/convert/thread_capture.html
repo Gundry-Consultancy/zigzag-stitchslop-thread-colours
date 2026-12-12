@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Thread capture</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef1f3,#14181b);--panel:light-dark(#ffffff,#1d2226);--ink:light-dark(#111619,#e9eef1);--dim:light-dark(#5b666d,#9aa6ad);--line:light-dark(#d5dbe0,#2c3439);--acc:#e8251a;--ok:#1f8a4c}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,"Segoe UI",sans-serif}
+header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--line);background:var(--panel)}
+h1{font-size:20px;margin:0 12px 0 0}
+main{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:16px;padding:16px;max-width:1500px;margin:auto}
+@media(max-width:900px){main{grid-template-columns:minmax(0,1fr)}}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+.cam{position:relative;background:#000;border-radius:8px;overflow:hidden;aspect-ratio:4/3}
+video,#overlay{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+button,select,input{font:inherit;font-size:15px;min-height:40px;padding:6px 12px;border-radius:7px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+button{cursor:pointer}button.go{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:1px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.sw{display:inline-block;width:44px;height:28px;border-radius:5px;border:1px solid var(--line);vertical-align:middle}
+.big{width:72px;height:48px}
+.dim{color:var(--dim)}.small{font-size:13px}
+.heard{font-size:22px;font-weight:600;min-height:32px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);vertical-align:middle}
+tr.sel{outline:3px solid var(--acc);outline-offset:-3px}
+tr{cursor:pointer}
+.tag{font-size:12px;padding:1px 7px;border-radius:9px;border:1px solid var(--line)}
+.tag.high{background:var(--ok);color:#fff;border-color:var(--ok)}
+.tabs{display:flex;gap:6px;margin-bottom:10px}.tabs button[aria-pressed=true]{background:var(--ink);color:var(--panel)}
+.scroll{max-height:62vh;overflow:auto}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--panel);padding:10px 16px;border-radius:8px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
+#toast.on{opacity:1}
+.patches{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+.patch{display:flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:7px;padding:6px}
+.patch.done{border-color:var(--ok);border-width:2px}
+@media(prefers-reduced-motion:reduce){#toast{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Thread capture</h1>
+  <span class="dim small" id="listname">loading…</span>
+  <span class="small" id="calstate"></span>
+</header>
+<main>
+  <section>
+    <div class="cam"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
+    <div class="row">
+      <span class="sw big" id="liveRaw" title="what the camera sees"></span>
+      <span class="sw big" id="liveFix" title="corrected by the calibration"></span>
+      <span class="small dim" id="liveText">camera off</span>
+    </div>
+    <div class="row">
+      <button id="startCam" class="go">Start camera</button>
+      <select id="camSel" aria-label="Camera"></select>
+      <button id="lockCam" title="Fix exposure and white balance so every snap is lit the same">Lock exposure &amp; white balance</button>
+      <label class="small">Sample size <input id="ring" type="range" min="10" max="40" value="18" aria-label="Sample size"></label>
+    </div>
+    <div class="small" id="warn" style="color:var(--acc);font-weight:600" aria-live="polite"></div>
+    <div class="row">
+      <button id="listen">Start listening</button>
+      <label class="small"><input type="checkbox" id="autosnap" checked> Snap when a number is heard</label>
+      <label class="small"><input type="checkbox" id="speak" checked> Say the result</label>
+    </div>
+    <div class="heard" id="heard" aria-live="polite"></div>
+    <div id="match" hidden style="margin-top:10px">
+      <div class="row" style="margin-top:0;align-items:flex-start">
+        <img id="mPic" alt="The spool as snapped" width="120" height="120" style="border-radius:8px;border:1px solid var(--line)">
+        <div><div class="small dim">Measured</div><span class="sw big" id="mHex"></span><div class="small" id="mInfo"></div></div>
+      </div>
+      <div class="small" style="margin-top:8px">Which Brother thread does it look like? Click one, or say “pick two”.</div>
+      <div class="patches" id="mCands" style="margin-top:6px"></div>
+    </div>
+    <div class="small dim">Say a spool's number ("zero eight eight one", "eight eight one", "white"), or "snap", "next", "redo".
+      Or click a spool and press <b>Space</b>.</div>
+  </section>
+
+  <section>
+    <div class="tabs">
+      <button id="tSpools" aria-pressed="true">Spools</button>
+      <button id="tCal" aria-pressed="false">Calibrate</button>
+    </div>
+    <div id="pSpools">
+      <div class="row" style="margin-top:0">
+        <button id="snap" class="go">Snap selected (Space)</button>
+        <span id="selInfo" class="small"></span>
+      </div>
+      <div class="scroll" style="margin-top:10px">
+        <table><thead><tr><th>No.</th><th>Drawer</th><th>Was</th><th>Now</th><th>Brother</th><th>How sure</th></tr></thead>
+        <tbody id="rows"></tbody></table>
+      </div>
+    </div>
+    <div id="pCal" hidden>
+      <p class="small">Hold each reference in the ring, under the light you'll measure in, then press its <b>Snap</b>.
+        Neutral ones (white, grey) fix the white balance; four or more colours also fix the camera's colour response.
+        The fit's error on each reference shows how far to trust it.</p>
+      <div class="row" style="margin-top:0">
+        <select id="refSet" aria-label="Reference set"></select>
+        <button id="clearCal">Clear calibration</button>
+      </div>
+      <div class="row"><input id="customHex" placeholder="#rrggbb" size="9" aria-label="Your own reference colour">
+        <input id="customName" placeholder="what it is" aria-label="Its name">
+        <button id="snapCustom">Snap as this colour</button></div>
+      <div class="patches" id="patches" style="margin-top:10px"></div>
+      <div id="fit" class="small" style="margin-top:10px"></div>
+    </div>
+  </section>
+</main>
+<div id="toast" role="status"></div>
+
+<script>
+{
+const TOKEN = '__TOKEN__';
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ------------------------------------------------------------ colour maths
+const toLin = (c) => (c /= 255) <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+const toSrgb = (l) => Math.round(255 * Math.min(1, Math.max(0, l <= 0.0031308 ? 12.92 * l : 1.055 * l ** (1 / 2.4) - 0.055)));
+const hexToRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+const rgbToHex = (r) => '#' + r.map((v) => v.toString(16).padStart(2, '0')).join('');
+const linToHex = (l) => rgbToHex(l.map(toSrgb));
+const hexToLin = (h) => hexToRgb(h).map(toLin);
+function lab(hex) {
+  const [r, g, b] = hexToLin(hex);
+  const x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047, y = 0.2126729 * r + 0.7151522 * g + 0.072175 * b,
+        z = (0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883;
+  const f = (t) => t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116;
+  return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))];
+}
+function de2000(h1, h2) {  // CIEDE2000, as the converter and zigzag use
+  const [l1, a1, b1] = lab(h1), [l2, a2, b2] = lab(h2), rad = Math.PI / 180;
+  const cm = (Math.hypot(a1, b1) + Math.hypot(a2, b2)) / 2, g = 0.5 * (1 - Math.sqrt(cm ** 7 / (cm ** 7 + 25 ** 7)));
+  const a1p = a1 * (1 + g), a2p = a2 * (1 + g), c1p = Math.hypot(a1p, b1), c2p = Math.hypot(a2p, b2);
+  const hp = (b, a) => (a === 0 && b === 0) ? 0 : (Math.atan2(b, a) / rad + 360) % 360;
+  const h1p = hp(b1, a1p), h2p = hp(b2, a2p);
+  let dh = h2p - h1p; if (c1p * c2p === 0) dh = 0; else if (dh > 180) dh -= 360; else if (dh < -180) dh += 360;
+  const dHp = 2 * Math.sqrt(c1p * c2p) * Math.sin(dh / 2 * rad), lpm = (l1 + l2) / 2, cpm = (c1p + c2p) / 2;
+  let hpm = c1p * c2p === 0 ? h1p + h2p : Math.abs(h1p - h2p) <= 180 ? (h1p + h2p) / 2 : (h1p + h2p < 360 ? (h1p + h2p + 360) / 2 : (h1p + h2p - 360) / 2);
+  const t = 1 - 0.17 * Math.cos((hpm - 30) * rad) + 0.24 * Math.cos(2 * hpm * rad) + 0.32 * Math.cos((3 * hpm + 6) * rad) - 0.2 * Math.cos((4 * hpm - 63) * rad);
+  const dth = 30 * Math.exp(-(((hpm - 275) / 25) ** 2)), rc = 2 * Math.sqrt(cpm ** 7 / (cpm ** 7 + 25 ** 7));
+  const sl = 1 + 0.015 * (lpm - 50) ** 2 / Math.sqrt(20 + (lpm - 50) ** 2), sc = 1 + 0.045 * cpm, sh = 1 + 0.015 * cpm * t;
+  const rt = -Math.sin(2 * dth * rad) * rc;
+  return Math.sqrt(((l2 - l1) / sl) ** 2 + ((c2p - c1p) / sc) ** 2 + (dHp / sh) ** 2 + rt * ((c2p - c1p) / sc) * (dHp / sh));
+}
+
+// -------------------------------------------------------- reference sets
+// sRGB of each reference. The ColorChecker Classic values are the widely
+// published (BabelColor) averages; LEGO's are Rebrickable's screen colours,
+// approximate; paper and a grey card only fix the white balance.
+const REFS = {
+  'Grey card + white paper (white balance)': [
+    ['White printer paper', '#f2f2f2'], ['18% grey card', '#777777'], ['Black card / felt', '#1e1e1e']],
+  'X-Rite ColorChecker Classic (24)': [
+    ['Dark skin', '#735244'], ['Light skin', '#c29682'], ['Blue sky', '#627a9d'], ['Foliage', '#576c43'],
+    ['Blue flower', '#8580b1'], ['Bluish green', '#67bdaa'], ['Orange', '#d67e2c'], ['Purplish blue', '#505ba6'],
+    ['Moderate red', '#c15a63'], ['Purple', '#5e3c6c'], ['Yellow green', '#9dbc40'], ['Orange yellow', '#e0a32e'],
+    ['Blue', '#383d96'], ['Green', '#469449'], ['Red', '#af363c'], ['Yellow', '#e7c71f'], ['Magenta', '#bb5695'],
+    ['Cyan', '#0885a1'], ['White 9.5', '#f3f3f2'], ['Neutral 8', '#c8c8c8'], ['Neutral 6.5', '#a0a0a0'],
+    ['Neutral 5', '#7a7a79'], ['Neutral 3.5', '#555555'], ['Black 2', '#343434']],
+  'LEGO bricks (approximate)': [
+    ['White', '#f4f4f4'], ['Light bluish grey', '#a0a5a9'], ['Dark bluish grey', '#6c6e68'], ['Black', '#1b2a34'],
+    ['Bright red', '#c91a09'], ['Bright blue', '#0055bf'], ['Bright yellow', '#f2cd37'], ['Dark green', '#237841'],
+    ['Bright orange', '#fe8a18'], ['Tan', '#e4cd9e']],
+};
+
+// ------------------------------------------------------------ state
+let data = null, brother = [], sel = null, cal = load('tc.cal', {pairs: []}), stream = null, track = null;
+
+function load(k, d) { try { return JSON.parse(localStorage.getItem(k)) || d; } catch { return d; } }
+function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('on'), 3500); }
+function say(msg) { if ($('speak').checked && 'speechSynthesis' in window) { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance(msg)); } }
+
+// ------------------------------------------------------------ calibration fit
+// Neutral pairs -> per-channel gains; four or more pairs -> a 3x3 matrix in
+// linear RGB, pulled toward those gains (ridge) so a few patches can't skew it.
+function fit() {
+  const P = cal.pairs; if (!P.length) return null;
+  const neutral = P.filter((p) => { const [r, g, b] = p.ref; return Math.max(r, g, b) - Math.min(r, g, b) < 0.03; });
+  const use = neutral.length ? neutral : P;
+  const gain = [0, 1, 2].map((c) => use.reduce((s, p) => s + p.ref[c] * p.meas[c], 0) / Math.max(1e-9, use.reduce((s, p) => s + p.meas[c] ** 2, 0)));
+  let M = [[gain[0], 0, 0], [0, gain[1], 0], [0, 0, gain[2]]], kind = 'white balance';
+  if (P.length >= 4) {
+    const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (const p of P) for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) A[i][j] += p.meas[i] * p.meas[j];
+    const lam = 0.05 * (A[0][0] + A[1][1] + A[2][2]) / 3;
+    M = [0, 1, 2].map((k) => {
+      const b = [0, 1, 2].map((i) => P.reduce((s, p) => s + p.meas[i] * p.ref[k], 0) + lam * (i === k ? gain[k] : 0));
+      const R = A.map((row, i) => row.map((v, j) => v + (i === j ? lam : 0)));
+      return solve3(R, b);
+    });
+    kind = 'colour matrix';
+  }
+  const apply = (m) => M.map((row) => row[0] * m[0] + row[1] * m[1] + row[2] * m[2]);
+  const errs = P.map((p) => ({name: p.name, de: de2000(linToHex(apply(p.meas)), linToHex(p.ref))}));
+  return {M, kind, apply, errs, mean: errs.reduce((s, e) => s + e.de, 0) / errs.length};
+}
+function solve3(A, b) {
+  const det = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  const d = det(A);
+  return [0, 1, 2].map((c) => det(A.map((row, i) => row.map((v, j) => j === c ? b[i] : v))) / d);
+}
+let F = fit();
+function correct(meas) { return F ? F.apply(meas) : meas; }
+
+// ------------------------------------------------------------ camera
+const video = $('video'), ov = $('overlay'), work = document.createElement('canvas');
+async function listCams() {
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  $('camSel').innerHTML = devs.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || 'Camera ' + (i + 1))}</option>`).join('');
+  const want = load('tc.cam', ''); if (devs.some((d) => d.deviceId === want)) $('camSel').value = want;
+}
+async function startCam() {
+  try {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    const id = $('camSel').value;
+    stream = await navigator.mediaDevices.getUserMedia({video: {deviceId: id ? {exact: id} : undefined, width: {ideal: 1280}, height: {ideal: 960}}});
+    track = stream.getVideoTracks()[0]; video.srcObject = stream; await video.play();
+    await listCams(); save('tc.cam', track.getSettings().deviceId || '');
+    $('startCam').textContent = 'Restart camera'; requestAnimationFrame(loop);
+  } catch (e) { toast('Camera: ' + e.message); }
+}
+async function lockCam() {
+  if (!track) return toast('Start the camera first.');
+  const caps = track.getCapabilities ? track.getCapabilities() : {}, adv = {}, done = [];
+  if ((caps.exposureMode || []).includes('manual')) { adv.exposureMode = 'manual'; done.push('exposure'); }
+  if ((caps.whiteBalanceMode || []).includes('manual')) { adv.whiteBalanceMode = 'manual'; done.push('white balance'); }
+  if ((caps.focusMode || []).includes('manual')) { adv.focusMode = 'manual'; done.push('focus'); }
+  try { if (done.length) await track.applyConstraints({advanced: [adv]}); toast(done.length ? 'Locked: ' + done.join(', ') + '. Recalibrate if you change the light.' : 'This camera won\'t lock exposure or white balance; keep the light steady and recalibrate now and then.'); }
+  catch (e) { toast('Lock: ' + e.message); }
+}
+// A ring's pixels in linear RGB, with the brightest and darkest fifth left
+// out (shine off the spool, shadows between threads), and how uneven the
+// rest is (a ring that isn't all thread is uneven).
+function sampleAt(fx, fy, rFrac) {
+  const w = video.videoWidth, h = video.videoHeight; if (!w) return null;
+  const r = Math.max(4, Math.round(Math.min(w, h) * rFrac)), x0 = Math.round(fx * w - r), y0 = Math.round(fy * h - r);
+  work.width = 2 * r; work.height = 2 * r;
+  const cx = work.getContext('2d', {willReadFrequently: true});
+  cx.drawImage(video, x0, y0, 2 * r, 2 * r, 0, 0, 2 * r, 2 * r);
+  const px = cx.getImageData(0, 0, 2 * r, 2 * r).data, list = [];
+  for (let y = 0; y < 2 * r; y++) for (let x = 0; x < 2 * r; x++) {
+    if ((x - r) ** 2 + (y - r) ** 2 > r * r) continue;
+    const i = 4 * (y * 2 * r + x), l = [toLin(px[i]), toLin(px[i + 1]), toLin(px[i + 2])];
+    list.push([0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2], l, [px[i], px[i + 1], px[i + 2]]]);
+  }
+  list.sort((a, b) => a[0] - b[0]);
+  const keep = list.slice(Math.floor(list.length * 0.2), Math.ceil(list.length * 0.8)), n = Math.max(1, keep.length);
+  const mean = [0, 1, 2].map((c) => keep.reduce((s, p) => s + p[1][c], 0) / n);
+  const m8 = [0, 1, 2].map((c) => keep.reduce((s, p) => s + p[2][c], 0) / n);
+  const sd = Math.max(...[0, 1, 2].map((c) => Math.sqrt(keep.reduce((s, p) => s + (p[2][c] - m8[c]) ** 2, 0) / n)));
+  return {mean, sd};
+}
+// One reading of the centre ring.
+function measureNow() {
+  const t = sampleAt(0.5, 0.5, $('ring').value / 200);
+  return t ? {meas: t.mean, raw: t.mean, sd: t.sd} : null;
+}
+async function sampleSteady() {  // several frames, averaged
+  const got = [];
+  for (let i = 0; i < 6; i++) { const s = measureNow(); if (s) got.push(s); await new Promise((r) => setTimeout(r, 60)); }
+  if (!got.length) return null;
+  const avg = (k) => [0, 1, 2].map((c) => got.reduce((s, g) => s + g[k][c], 0) / got.length);
+  return {meas: avg('meas'), raw: avg('raw'), sd: Math.max(...got.map((g) => g.sd))};
+}
+// What's wrong with a reading, in words for the user.
+function problems(s, fixed) {
+  const p = [];
+  if (!F) p.push('no white balance yet: hold the paper in the ring and say "white balance"');
+  if (s.sd > 24) p.push('the ring sees more than thread (hold the spool closer, or shrink the ring)');
+  if (fixed.some((v) => v >= 0.995)) p.push('brighter than a camera can show (fluorescent or neon thread?): its colour will read duller than it is');
+  return p;
+}
+function photo() {
+  const w = video.videoWidth, h = video.videoHeight, r = Math.round(Math.min(w, h) * 0.3), c = document.createElement('canvas');
+  c.width = c.height = 240; c.getContext('2d').drawImage(video, w / 2 - r, h / 2 - r, 2 * r, 2 * r, 0, 0, 240, 240);
+  return c.toDataURL('image/jpeg', 0.8);
+}
+function loop() {
+  const w = video.videoWidth, h = video.videoHeight;
+  if (w) {
+    ov.width = ov.clientWidth; ov.height = ov.clientHeight;
+    const k = Math.min(ov.width / w, ov.height / h), r = Math.min(w, h) * $('ring').value / 200 * k;
+    const c = ov.getContext('2d'); c.clearRect(0, 0, ov.width, ov.height);
+    c.lineWidth = 3; c.strokeStyle = '#fff'; c.beginPath(); c.arc(ov.width / 2, ov.height / 2, r, 0, 7); c.stroke();
+    c.lineWidth = 1; c.strokeStyle = '#000'; c.beginPath(); c.arc(ov.width / 2, ov.height / 2, r + 2, 0, 7); c.stroke();
+    loop.n = (loop.n || 0) + 1;
+    const s = loop.n % 4 === 0 ? measureNow() : null;  // the swatches needn't change every frame
+    if (s) {
+      const fixed = correct(s.meas), raw = linToHex(s.raw), fix = linToHex(fixed), top = nearest3(fix);
+      $('liveRaw').style.background = raw; $('liveFix').style.background = fix;
+      $('liveText').textContent = `seen ${raw} → ${fix} · Brother ${top.map((b) => `${b.code} ${b.name} (${b.de.toFixed(1)})`).join(', ')}`;
+      $('warn').textContent = problems(s, fixed).join(' · ');
+    }
+  }
+  requestAnimationFrame(loop);
+}
+function nearest3(hex, n = 3) {
+  return brother.map((b) => ({...b, de: de2000(hex, b.hex)})).sort((a, b) => a.de - b.de).slice(0, n);
+}
+function nearest(hex) { return nearest3(hex)[0] || {code: '?', name: '', de: 0}; }
+
+// ------------------------------------------------------------ spools
+function spoolHex(t) { return t.hex || (brother.find((b) => b.code === String(t.brother || '').padStart(3, '0')) || {}).hex || null; }
+function render() {
+  const T = data.threads;
+  $('rows').innerHTML = T.map((t, i) => {
+    const m = t.measured && t.measured.snaps ? t.measured : null;
+    const before = m ? (m.before || {}) : t, was = m ? (before.hex || spoolHex({brother: t.brother})) : spoolHex(t), now = m ? t.hex : '';
+    const b = now ? nearest(now) : null, conf = t.confidence || (spoolHex(t) ? 'high' : '–');
+    const how = m ? `${m.n} snap${m.n > 1 ? 's' : ''}${m.n > 1 ? ' ±' + m.spread : ''}` : conf;
+    return `<tr data-i="${i}" class="${sel === i ? 'sel' : ''}"><td><b>${esc(t.no)}</b></td><td>${esc(t.drawer || '')}</td>
+      <td>${was ? `<span class="sw" style="background:${esc(was)}" title="${esc(was)}"></span>` : '<span class="dim">–</span>'}</td>
+      <td>${now ? `<span class="sw" style="background:${esc(now)}" title="${esc(now)}"></span>` : ''}</td>
+      <td>${b ? `<span class="sw" style="background:${esc(b.hex)}"></span> ${esc(b.code)}${m && m.ambiguous ? '?' : ''}` : esc(t.brother || t.brother_nearest || '')}</td>
+      <td><span class="tag ${m && t.confidence === 'high' ? 'high' : ''}">${esc(how)}</span></td></tr>`;
+  }).join('');
+  const done = T.filter((t) => t.measured && t.measured.snaps).length;
+  $('listname').textContent = `${data.name || 'Thread list'} · ${done} of ${T.length} measured`;
+  if (sel != null) { $('selInfo').textContent = `Selected ${T[sel].no}${T[sel].note ? ' — ' + T[sel].note : ''}`; document.querySelector('tr.sel')?.scrollIntoView({block: 'nearest'}); }
+}
+async function refresh() {
+  const r = await (await fetch('/api/data')).json(); data = r.data; brother = r.brother; render();
+}
+function select(i) { sel = i; render(); }
+// After a number is heard: count down so there's time to hold the spool up,
+// then snap with the check below. Anything said meanwhile cancels it.
+let countdown = null;
+function cancelCountdown() { if (countdown) { clearInterval(countdown); countdown = null; } }
+function countdownSnap() {
+  cancelCountdown();
+  let n = 3; const tick = () => {
+    if (n === 0) { cancelCountdown(); snapSpool(true); return; }
+    $('heard').textContent = `Hold ${data.threads[sel].no} in the ring… ${n}`; if ($('speak').checked) say(String(n)); n--;
+  };
+  tick(); countdown = setInterval(tick, 900);
+}
+// checked: a snap the page started on its own (after a number) is saved only
+// if it looks like that spool could; a snap asked for ("snap", Space, the
+// button) is saved whatever it looks like, for a spool whose guess was wrong.
+async function snapSpool(checked = false) {
+  cancelCountdown();
+  if (sel == null) return toast('Pick a spool first: say its number or click its row.');
+  if (!stream) return toast('Start the camera first.');
+  const t = data.threads[sel], s = await sampleSteady(); if (!s) return;
+  const fixed = correct(s.meas), hex = linToHex(fixed), flags = problems(s, fixed);
+  const expected = spoolHex(t);
+  if (checked === true && expected && de2000(hex, expected) > 25) {
+    const saw = nearest(hex), want = nearest(expected);
+    toast(`Not saved: that looks like ${saw.name} (${hex}), not like ${t.no}'s expected ${want.name}. Hold the spool in the ring and say "snap" (or press Space) to save it anyway.`);
+    say(`That looks like ${saw.name}, not ${want.name}. Hold the spool up and say snap.`);
+    return;
+  }
+  const pic = photo();
+  const body = {no: t.no, hex, raw: linToHex(s.raw), photo: pic, flags,
+    calibration: F ? {kind: F.kind, refs: cal.pairs.length, id: cal.id, meanDeltaE: +F.mean.toFixed(1)} : {}};
+  const res = await fetch('/api/measure', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Token': TOKEN}, body: JSON.stringify(body)});
+  const out = await res.json();
+  if (!res.ok) return toast(out.error || 'Not saved.');
+  data.threads[sel] = out.spool; render();
+  last = sel; showMatch(sel, pic);
+  const m = out.spool.measured, top = m.nearestBrother, agree = m.n < 2 ? 'first snap' :
+    m.spread <= 4 ? `${m.n} snaps agree (±${m.spread})` : `${m.n} snaps DISAGREE (±${m.spread}): snap again`;
+  toast(`${t.no}: ${out.spool.hex} · ${agree} · Brother ${top.map((b) => `${b.code} ${b.name} (${b.deltaE})`).join(', ')}` +
+        (m.ambiguous ? ' · the nearest two are almost equal' : '') + (flags.length ? ' · ' + flags.join(' · ') : ''));
+  say(`${spokenNo(t.no)}. ${m.n < 2 ? 'Saved' : m.spread <= 4 ? m.n + ' snaps agree' : 'Snaps disagree, say it again'}. ` +
+      `Nearest Brother ${top[0].name}${m.ambiguous ? ', or ' + top[1].name : ''}.`);
+}
+let last = null, shown = null, picFor = null;
+// The last snap beside its candidates, to pick the Brother thread it looks like.
+function showMatch(i, pic) {
+  const t = data.threads[i], m = t.measured || {}, has = !!(m.snaps && m.snaps.length);
+  const measuredHex = !has ? null : m.chosen ? combineHex(m.snaps) : t.hex;
+  const cands = measuredHex ? nearest3(measuredHex, 5) : [];
+  shown = {i, cands};
+  $('match').hidden = false;
+  if (pic) { $('mPic').src = pic; picFor = i; }
+  $('mPic').hidden = picFor !== i;  // (another spool's picture never shows)
+  $('mHex').style.background = measuredHex || 'transparent';
+  $('mInfo').textContent = `${t.no}: ${measuredHex || ''}` + (m.n ? ` · ${m.n} snap${m.n > 1 ? 's' : ''}${m.n > 1 ? ' ±' + m.spread : ''}` : '') +
+    (m.chosen ? ` · you chose Brother ${m.chosen}` : '');
+  $('mCands').innerHTML = cands.map((b, k) => `<button class="patch ${m.chosen === b.code ? 'done' : ''}" data-c="${k}" style="text-align:left">
+      <span class="sw" style="background:${esc(b.hex)}"></span><span class="small"><b>${k + 1}.</b> ${esc(b.code)} ${esc(b.name)}<br><span class="dim">ΔE ${b.de.toFixed(1)}</span></span></button>`).join('');
+}
+function combineHex(snaps) {  // the snaps' mean, as the server takes it (for after a choice)
+  const same = snaps.filter((s) => s.cal === snaps[snaps.length - 1].cal), L = same.map((s) => hexToLin(s.hex));
+  return linToHex([0, 1, 2].map((c) => L.reduce((a, l) => a + l[c], 0) / L.length));
+}
+async function choose(k) {
+  if (!shown || !shown.cands[k]) return toast('Snap a spool first, then pick one of its matches.');
+  const t = data.threads[shown.i], b = shown.cands[k];
+  const res = await fetch('/api/choose', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Token': TOKEN}, body: JSON.stringify({no: t.no, brother: b.code})});
+  const out = await res.json(); if (!res.ok) return toast(out.error || 'Not saved.');
+  data.threads[shown.i] = out.spool; render(); showMatch(shown.i);
+  toast(`${t.no} is Brother ${b.code} ${b.name}`); say(`${spokenNo(t.no)} is Brother ${b.name}.`);
+}
+const spokenNo = (no) => /^\d+$/.test(no) ? no.split('').join(' ') : no;
+
+// ------------------------------------------------------------ calibration UI
+function renderCal() {
+  const set = $('refSet').value, P = REFS[set] || [];
+  $('patches').innerHTML = P.map(([name, hex], i) => {
+    const got = cal.pairs.find((p) => p.name === name && p.set === set);
+    return `<div class="patch ${got ? 'done' : ''}"><span class="sw" style="background:${hex}"></span>
+      <span class="small" style="flex:1">${esc(name)}</span><button data-p="${i}">Snap</button></div>`;
+  }).join('');
+  F = fit();
+  $('calstate').textContent = F ? `Calibrated: ${F.kind}, ${cal.pairs.length} refs, mean error ΔE ${F.mean.toFixed(1)}` : 'Not calibrated';
+  $('fit').innerHTML = F ? 'Error after correction: ' + F.errs.map((e) => `${esc(e.name)} ${e.de.toFixed(1)}`).join(' · ') +
+    '<br><span class="dim">Under about 3 is very good, under 6 usable; a big one usually means that reference was mis-snapped: snap it again.</span>' : '';
+}
+async function snapRef(name, hex, set) {
+  if (!stream) return toast('Start the camera first.');
+  const s = await sampleSteady(); if (!s) return;
+  cal.pairs = cal.pairs.filter((p) => !(p.name === name && p.set === set));
+  cal.pairs.push({name, set, ref: hexToLin(hex), meas: s.meas});
+  cal.id = Math.random().toString(36).slice(2, 8);  // a new calibration: snaps average only within one
+  save('tc.cal', cal); renderCal();
+  toast(`${name}: seen ${linToHex(s.meas)}, should be ${hex}`);
+}
+
+// ------------------------------------------------------------ speech
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, listening = false;
+const WORDS = {zero: '0', oh: '0', o: '0', nought: '0', one: '1', won: '1', two: '2', to: '2', too: '2', three: '3', tree: '3',
+  four: '4', for: '4', fore: '4', five: '5', six: '6', sex: '6', seven: '7', eight: '8', ate: '8', nine: '9', nein: '9'};
+function heard(text) {
+  const words = text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
+  cancelCountdown();
+  $('heard').textContent = '“' + text.trim() + '”';
+  // "white paper" / "white balance" / "paper": the sheet in the ring sets the white balance.
+  if (words.includes('paper') || words.includes('balance'))
+    return snapRef('White printer paper', '#f2f2f2', 'Grey card + white paper (white balance)');
+  // "pick two" / "choose 3" / "option one": one of the last snap's matches.
+  const at = words.findIndex((w) => ['pick', 'choose', 'option'].includes(w));
+  if (at >= 0) { const d = (words.slice(at + 1).map((w) => /^\d$/.test(w) ? w : WORDS[w]).find(Boolean)); if (d) return choose(+d - 1); }
+  if (words.some((w) => ['snap', 'capture', 'take'].includes(w))) return snapSpool();
+  if (words.includes('next')) { select(Math.min(data.threads.length - 1, (sel ?? -1) + 1)); return; }
+  if (words.some((w) => ['redo', 'again', 'retake'].includes(w)) && last != null) { select(last); return snapSpool(); }
+  if (words.includes('white')) return pick('white');
+  let digits = '', dbl = false;
+  for (const w of words) {
+    if (w === 'double') { dbl = true; continue; }
+    const d = /^\d+$/.test(w) ? w : WORDS[w];
+    if (d) { digits += dbl ? d + d : d; dbl = false; }
+  }
+  if (digits) pick(digits);
+}
+function pick(code) {
+  const T = data.threads, c = code.toLowerCase();
+  let i = T.findIndex((t) => String(t.no).toLowerCase() === c);
+  if (i < 0 && /^\d+$/.test(c)) i = T.findIndex((t) => /^\d+$/.test(t.no) && +t.no === +c.slice(-4));
+  if (i < 0) { toast(`No spool ${code} in the list.`); return; }
+  select(i);
+  if ($('autosnap').checked) countdownSnap();
+}
+function toggleListen() {
+  if (!SR) return toast('Speech needs Chrome or Edge. Click rows instead.');
+  if (listening) { listening = false; rec && rec.stop(); $('listen').textContent = 'Start listening'; return; }
+  rec = new SR(); rec.lang = 'en-GB'; rec.continuous = true; rec.interimResults = false;
+  rec.onresult = (e) => { for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) heard(e.results[i][0].transcript); };
+  rec.onend = () => { if (listening) rec.start(); };
+  rec.onerror = (e) => { if (e.error === 'not-allowed') { listening = false; $('listen').textContent = 'Start listening'; toast('Microphone not allowed.'); } };
+  listening = true; rec.start(); $('listen').textContent = 'Stop listening';
+}
+
+// ------------------------------------------------------------ wiring
+$('startCam').onclick = startCam; $('camSel').onchange = startCam; $('lockCam').onclick = lockCam;
+$('listen').onclick = toggleListen; $('snap').onclick = () => snapSpool();
+$('rows').onclick = (e) => { const tr = e.target.closest('tr'); if (tr) { select(+tr.dataset.i); if (data.threads[+tr.dataset.i].measured) showMatch(+tr.dataset.i); } };
+$('mCands').onclick = (e) => { const b = e.target.closest('button[data-c]'); if (b) choose(+b.dataset.c); };
+document.addEventListener('keydown', (e) => {
+  if (e.target.matches('input,select,textarea')) return;
+  if (e.code === 'Space') { e.preventDefault(); snapSpool(); }
+  if (e.key === 'ArrowDown') { e.preventDefault(); select(Math.min(data.threads.length - 1, (sel ?? -1) + 1)); }
+  if (e.key === 'ArrowUp') { e.preventDefault(); select(Math.max(0, (sel ?? 1) - 1)); }
+});
+const tab = (cal) => { $('pSpools').hidden = cal; $('pCal').hidden = !cal; $('tSpools').setAttribute('aria-pressed', !cal); $('tCal').setAttribute('aria-pressed', cal); };
+$('tSpools').onclick = () => tab(false); $('tCal').onclick = () => tab(true);
+$('refSet').innerHTML = Object.keys(REFS).map((k) => `<option>${esc(k)}</option>`).join('');
+$('refSet').value = load('tc.set', Object.keys(REFS)[0]);
+$('refSet').onchange = () => { save('tc.set', $('refSet').value); renderCal(); };
+$('patches').onclick = (e) => { const b = e.target.closest('button[data-p]'); if (!b) return; const [n, h] = REFS[$('refSet').value][+b.dataset.p]; snapRef(n, h, $('refSet').value); };
+$('snapCustom').onclick = () => { const h = $('customHex').value.trim().toLowerCase(); if (!/^#[0-9a-f]{6}$/.test(h)) return toast('Give the colour as #rrggbb.'); snapRef($('customName').value.trim() || h, h, 'custom'); };
+$('clearCal').onclick = () => { cal = {pairs: []}; save('tc.cal', cal); renderCal(); };
+renderCal(); refresh().catch((e) => toast('Could not load the list: ' + e.message));
+if (navigator.mediaDevices) listCams().catch(() => {});
+}
+</script>
+</body>
+</html>

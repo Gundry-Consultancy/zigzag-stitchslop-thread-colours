@@ -63,7 +63,10 @@ About everything the app's commands cover:
   choose, save the project, and import SVG, DXF and machine files;
 - convert an SVG made by zigzag into a project with its satins, angles,
   spacing, underlay and sewing order intact, and turn a project back into a
-  zigzag SVG. This needs Python 3.8 or newer.
+  zigzag SVG. This needs Python 3.8 or newer;
+- keep designs to the thread spools you own: list them once (or measure them
+  with a webcam, `skills/convert/thread_capture.py`), and conversions use only
+  those colours.
 
 The list comes from the app itself, so it grows as the app does. The fabric is
 set in the app only.

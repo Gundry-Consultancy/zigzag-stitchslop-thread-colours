@@ -42,7 +42,28 @@ The first release.
     prompts and header survive opening and downloading in the app.
   - Stitch Slop-only settings ride in `data-stitchslop`, so project → SVG →
     project is exact.
+  - zigzag's fixed defaults are applied, not left to Stitch Slop's: an
+    unset fill angle is 0°, and fills are cut away under later ones
+    (`overlaps`).
+  - zigzag 0.1.19's fill underlay (`fu=`) and underlay inset (`ui=`).
+  - The app strips `' " & < >` from unknown keys on opening a project, so the
+    notes the converter keeps on each object escape them.
   - Python 3.8+, standard library only. Tests: `npm run test:convert`.
+- **Thread lists: sew in the spools on the shelf.** A thread list is a JSON
+  file of the spools someone owns. A spool's colour is a Brother thread match
+  or a measured hex, each with how sure it is.
+  - `--threads` makes both conversions use only those spools, by CIEDE2000
+    distance. A colour with no close spool is left as it is and reported.
+  - `threads` reports which spool each colour of a design would use.
+- **`thread_capture.py`: measure spools with a webcam.** A page on
+  localhost uses the webcam and speech recognition.
+  - Say "white balance" with white paper in the ring, then say a spool's
+    number while you show it.
+  - Snaps are averaged and checked for agreement, and a snap that doesn't
+    look like its spool isn't saved without asking.
+  - Each snap shows its photo beside the five nearest Brother threads to
+    pick from.
+  - It writes straight into the thread list, after a backup.
 - **No Node.js needed on Claude Code's PATH.** A launcher finds Node where
   version managers and Homebrew put it, or asks the login shell. With none at
   all, it answers the MCP handshake itself and offers `install_runtime`. That

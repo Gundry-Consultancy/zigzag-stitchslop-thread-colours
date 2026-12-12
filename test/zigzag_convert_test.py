@@ -180,7 +180,7 @@ class ZigzagRules(unittest.TestCase):
             'meander_s=3': ('meander', {'spacingMm': 3}),
             'blanket_w=2.5': ('motif', {'widthMm': 2.5, 'preset': 'estitch'}),
             'satin_border': ('satinStroke', {'widthMm': 2.0}),
-            'fill_pc=0.2': ('tatami', {'pullCompensationMm': 0.2}),
+            'fill_pc=0.2': ('tatami', {'angleDeg': 0, 'pullCompensationMm': 0.2}),
         }
         for code, (treatment, params) in cases.items():
             objs, _ = one_shape(f'<path id="S_{code}" fill="#123456" {SQUARE}/>')
@@ -193,6 +193,19 @@ class ZigzagRules(unittest.TestCase):
         self.assertEqual((o['startAt'], o['endAt']), ([60, 20], [60, 60]))
         objs, _ = one_shape(f'<path id="S_skip" fill="#123456" {SQUARE}/>')
         self.assertFalse(objs[0]['visible'])
+
+    def test_zigzag_s_fixed_defaults_are_said_outright(self):
+        # An unset fill angle is 0 in zigzag (FILL_ANGLE), not a fabric's, so
+        # it is written; fills are cut away under later ones (overlaps=1, also
+        # zigzag's default) unless the header says overlaps=0.
+        objs, _ = one_shape(f'<path id="Sky_fill" fill="#00f" {SQUARE}/>')
+        self.assertEqual((objs[0]['params'], objs[0]['removeOverlaps']), ({'angleDeg': 0}, True))
+        svg = (f'<svg data-zigzag="overlaps=0" xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" '
+               f'viewBox="0 0 100 100"><path id="Sky_fill" fill="#00f" {SQUARE}/></svg>')
+        self.assertFalse(z.svg_to_project(svg)[0]['objects'][0]['removeOverlaps'])
+        # ... and the way back doesn't write the angle into an id that never said it.
+        back = z.project_to_svg(z.svg_to_project(svg)[0])[0]
+        self.assertEqual(codes_by_shape(back)['Sky'][1], {'o': '0'})
 
     def test_what_has_no_order_sews_last_in_document_order(self):
         # svg.rs sorts stably by o=, none last: an outline without stroke.o=
@@ -214,6 +227,18 @@ class ZigzagRules(unittest.TestCase):
         self.assertEqual(objs[0]['underlay'], [])
         objs, _ = one_shape(f'<path id="S_satin_u=0_ul=center" {line}/>')
         self.assertEqual(objs[0]['underlay'], [])  # u=0 wins, as in zigzag
+
+    def test_fill_underlay_and_inset(self):
+        # zigzag 0.1.19: fu= a fill's passes (walk: Stitch Slop's edgeRun; rows:
+        # its tatami), ui= how far inside the edge the underlay runs.
+        objs, _ = one_shape(f'<path id="S_fill_fu=walk+rows_ui=0.6" fill="#00f" {SQUARE}/>')
+        self.assertEqual(objs[0]['underlay'], [{'type': 'edgeRun', 'insetMm': 0.6}, {'type': 'tatami'}])
+        objs, _ = one_shape(f'<path id="S_fill_fu=none" fill="#00f" {SQUARE}/>')
+        self.assertEqual(objs[0]['underlay'], [])
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">'
+               f'<path id="S_fill_fu=w+r_ui=0.6_o=0" fill="#00f" {SQUARE}/></svg>')
+        back = z.project_to_svg(z.svg_to_project(svg)[0])[0]
+        self.assertEqual(codes_by_shape(back), codes_by_shape(svg))  # kept as written
 
     def test_hidden_elements_and_gradients(self):
         objs, _ = one_shape(f'<path id="Gone_fill" display="none" fill="#000" {SQUARE}/>'
@@ -341,7 +366,7 @@ class StitchSlopProject(unittest.TestCase):
     def test_zigzag_codes_written(self):
         svg, _, report = z.project_to_svg(self.p)
         c = codes_by_shape(svg)
-        self.assertEqual(c['Body'][:2], ('fill', {'a': '30', 'l': '3', 'o': '0'}))
+        self.assertEqual(c['Body'][:2], ('fill', {'a': '30', 'l': '3', 'fu': 'rows', 'o': '0'}))  # its tatami underlay
         self.assertEqual(c['Fin'][:2], ('satin', {'s': '0.6', 'w': '1.3', 'st': '0', 'o': '1'}))  # startAt: its first point
         self.assertEqual(c['Ripple'][:2], ('run', {'l': '1.5', 'r': '5', 'hide': '1', 'o': '2'}))
         root = ET.fromstring(svg)
@@ -349,7 +374,6 @@ class StitchSlopProject(unittest.TestCase):
         self.assertEqual(root.get('data-zigzag'), 'hoop=130x180')
         lines = '\n'.join(report.lines())
         self.assertIn('"gradient"', lines)
-        self.assertIn('An underlay zigzag cannot say', lines)
 
     def test_without_the_stash_the_stitching_still_comes_back(self):
         svg, _, _ = z.project_to_svg(self.p, stash=False)
@@ -419,6 +443,81 @@ class Geometry(unittest.TestCase):
         self.assertEqual(p['main']['codes']['ul'], 'center+contour')
         self.assertEqual(p['main']['codes']['txt'], 'a%5Fb%3Bc%20d')  # escaped, never split
         self.assertEqual(p['main']['flags'], ['trimbefore'])
+
+
+class ThreadLists(unittest.TestCase):
+    """Sewing in the spools on the shelf: a thread list, matched by CIEDE2000."""
+
+    LIST = {'name': 'Shelf', 'threads': [
+        {'no': '1394', 'drawer': 'bottom', 'brother': '027'},
+        {'no': '0881', 'drawer': 'bottom', 'brother': '17'},
+        {'no': '7000', 'hex': '#ed171f'},
+        {'no': '1399', 'note': 'no colour yet'},
+    ]}
+
+    def load(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'shelf.json')
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(self.LIST, f)
+            return z.load_threads(path)
+
+    def test_delta_e_matches_sharma_s_test_data(self):
+        for a, b, want in [((50, 2.6772, -79.7751), (50, 0, -82.7485), 2.0425),
+                           ((50, 2.49, -0.001), (50, -2.49, 0.0009), 7.1792),
+                           ((50, 2.5, 0), (73, 25, -18), 27.1492),
+                           ((90.9257, -0.5406, -0.9208), (88.6381, -0.8985, -0.7239), 1.5381)]:
+            self.assertAlmostEqual(z.delta_e2000_lab(a, b), want, places=4)
+
+    def test_a_spool_s_colour_comes_from_its_brother_match_or_hex(self):
+        name, threads = self.load()
+        got = {t['no']: t['hex'] for t in threads}
+        self.assertEqual(got, {'1394': '#e3f35b', '0881': '#a8deeb', '7000': '#ed171f', '1399': None})
+
+    def test_guessed_colours_wait_for_confirmation(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'shelf.json')
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump({'threads': [{'no': 'A', 'hex': '#ff0000', 'confidence': 'low'},
+                                       {'no': 'B', 'hex': '#00ff00', 'confidence': 'medium'},
+                                       {'no': 'C', 'hex': '#0000ff'}]}, f)
+            _, ts = z.load_threads(path)
+            self.assertEqual([(t['no'], t['hex'], t.get('unconfirmed', False)) for t in ts],
+                             [('A', None, True), ('B', '#00ff00', False), ('C', '#0000ff', False)])
+            self.assertEqual(ts[0]['proposedHex'], '#ff0000')
+            _, ts = z.load_threads(path, 'low')
+            self.assertEqual(ts[0]['hex'], '#ff0000')
+            _, ts = z.load_threads(path, 'high')
+            self.assertEqual([t['hex'] for t in ts], [None, None, '#0000ff'])
+
+    def test_colours_snap_to_close_spools_and_far_ones_are_left(self):
+        _, threads = self.load()
+        objs = [{'threadRgb': '#a9dfec', 'params': {}},                     # sky: 0881
+                {'threadRgb': '#ffffff', 'params': {}},                     # nothing near
+                {'threadRgb': '#ff0000', 'params': {'gradient': {'stops': [{'rgb': '#e3f35c'}]}}}]
+        rows = z.match_threads(objs, threads, apply=True)
+        self.assertEqual([o['threadRgb'] for o in objs], ['#a8deeb', '#ffffff', '#ed171f'])
+        self.assertEqual(objs[2]['params']['gradient']['stops'][0]['rgb'], '#e3f35b')
+        self.assertEqual(objs[2]['x-thread'], {'no': ['7000', '1394']})
+        self.assertNotIn('x-thread', objs[1])
+        self.assertEqual([r['close'] for r in rows if r['colour'] == '#ffffff'], [False])
+
+    def test_the_converter_sews_in_the_list_s_spools(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, shelf = os.path.join(d, 'badge.svg'), os.path.join(d, 'shelf.json')
+            with open(src, 'w', encoding='utf-8') as f:
+                f.write(ZIGZAG_SVG)
+            with open(shelf, 'w', encoding='utf-8') as f:
+                json.dump(self.LIST, f)
+            r = subprocess.run([sys.executable, '-I', SCRIPT, 'to-stitchslop', src, '--threads', shelf],
+                               capture_output=True, text=True, encoding='utf-8')
+            out = json.loads(r.stdout)
+            self.assertEqual(out['threads']['withoutColour'], ['1399'])
+            self.assertIn('7000', out['threads']['spoolsUsed'])          # the rope's #ff0000
+            self.assertTrue(any('no colour yet' in w for w in out['warnings']))
+            r = subprocess.run([sys.executable, '-I', SCRIPT, 'threads', shelf, src],
+                               capture_output=True, text=True, encoding='utf-8')
+            self.assertEqual(json.loads(r.stdout)['spools'], 4)
 
 
 class CommandLine(unittest.TestCase):

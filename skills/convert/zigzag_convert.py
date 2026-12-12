@@ -537,12 +537,13 @@ ZZ_SETTING_KEYS = {
     'a', 's', 'l', 'u', 'ul', 'pc', 'r', 'w', 'border', 'ss', 't', 'o', 'split', 'lean', 'even',
     'overlap', 'cut', 'mitred', 'rails', 'st', 'en', 'trim', 'trimbefore', 'hide', 'lock', 'keep',
     'spiral', 'style', 'colors', 'sett', 'cell', 'fade', 'motif', 'tile', 'layout', 'join', 'set',
-    'letters', 'via', 'stop',
+    'letters', 'via', 'stop', 'fu', 'ui',
 }
 # An outline narrower than this (mm) with no stitch type is sewn as a run,
 # else as satin (zigzag: `width >= 10.0` units of 0.1mm).
 ZZ_SATIN_FROM_MM = 1.0
 ZZ_BORDER_SATIN_MM = 2.0    # zigzag's OUTLINE_SATIN_WIDTH
+ZZ_FILL_ANGLE = 0           # zigzag's FILL_ANGLE: an unset fill angle is 0, whatever the fabric
 ZZ_APPLIQUE_SATIN_MM = 3.0  # zigzag's APPLIQUE_WIDTH
 
 # zigzag's satin underlay passes -> Stitch Slop underlay layers, in zigzag's
@@ -805,6 +806,22 @@ def _underlay_layers(value):
     return [{'type': t} for t in SS_UNDERLAY_ORDER if t in found]
 
 
+def _fill_underlay_layers(value):
+    """zigzag fu= -> Stitch Slop layers ([] for none), or None if unreadable."""
+    v = value.lower()
+    if v in ('none', '0'):
+        return []
+    found = set()
+    for part in re.split(r'[+|/]', v):
+        if part in ('walk', 'w'):
+            found.add('edgeRun')
+        elif part in ('rows', 'r'):
+            found.add('tatami')
+        else:
+            return None
+    return [{'type': t} for t in ('edgeRun', 'tatami') if t in found]
+
+
 # What each Stitch Slop treatment takes from zigzag's numbers.
 NUMBER_KEYS = {
     'tatami': {'a': 'angleDeg', 's': 'rowSpacingMm', 'l': 'stitchLengthMm', 'pc': 'pullCompensationMm'},
@@ -817,7 +834,7 @@ NUMBER_KEYS = {
     'motif': {'s': 'lengthMm', 'w': 'widthMm'},
 }
 # Keys read for every treatment.
-COMMON_KEYS = {'kind', 'o', 't', 'u', 'ul', 'hide', 'lock', 'trimbefore', 'st', 'en'}
+COMMON_KEYS = {'kind', 'o', 't', 'u', 'ul', 'fu', 'ui', 'hide', 'lock', 'trimbefore', 'st', 'en'}
 
 
 # zigzag's own bookkeeping, kept for the way back without a warning: set=agent
@@ -835,6 +852,10 @@ def apply_settings(obj, kind, s, report, width_mm=None, inherited=()):
     what a setting states is written: anything absent stays inherited."""
     t = obj['treatment']
     p = obj['params']
+    if t == 'tatami' and parse_number(s.get('a')) is None:
+        # zigzag's fill angle is a fixed 0 when unset (params.rs FILL_ANGLE),
+        # not a fabric's; Stitch Slop's unset angle is its own, so say it.
+        p['angleDeg'] = ZZ_FILL_ANGLE
     for key, target in NUMBER_KEYS.get(t, {}).items():
         v = parse_number(s.get(key))
         if v is None:
@@ -880,6 +901,22 @@ def apply_settings(obj, kind, s, report, width_mm=None, inherited=()):
         else:
             report.add(f'zigzag ul={s["ul"]} asks for an underlay a Stitch Slop {t} cannot take; '
                        'it keeps the fabric\'s (the code is kept for the way back)')
+    if 'fu' in s and t == 'tatami' and obj.get('underlay') != []:
+        # zigzag 0.1.19: a fill's own passes, walk (a run just inside the edge,
+        # Stitch Slop's edgeRun) then rows (across the fill's, its tatami).
+        layers = _fill_underlay_layers(s['fu'])
+        if layers is None:
+            report.add(f'zigzag fu={s["fu"]} is not a fill underlay zigzag reads; it was ignored')
+        else:
+            obj['underlay'] = layers
+    inset = parse_number(s.get('ui'))
+    if inset is not None:
+        layers = [L for L in obj.get('underlay') or [] if L['type'] in ('edgeRun', 'centerRun', 'zigzag')]
+        for L in layers:
+            L['insetMm'] = num(min(max(inset, 0), 3))
+        if not layers:
+            report.add(f'zigzag ui={s["ui"]} (underlay inset) has nothing to set on a {t} whose underlay is the fabric\'s; '
+                       'kept for the way back')
     if s.get('hide') in ('1', 'on', 'yes', 'true') or kind == 'skip':
         obj['visible'] = False
     if s.get('lock') in ('1', 'on', 'yes', 'true'):
@@ -1217,10 +1254,17 @@ def svg_to_project(svg_text, *, title=None, place='auto', source_name=None, tol=
             if k not in ('objects', 'optOrder'):
                 project[k] = v
         project['optOrder'] = [o['id'] for o in objects]
+    # zigzag cuts fills away under the objects sewn over them (document
+    # setting overlaps, on unless it says 0); in Stitch Slop that is each
+    # tatami's removeOverlaps ("cut this fill away under fills sewn after it").
+    if own is None and header.get('overlaps', '1') != '0':
+        for o in objects:
+            if o['treatment'] == 'tatami' and 'x-zigzag' in o:
+                o['removeOverlaps'] = True
     if header:
         project['x-zigzag'] = {'header': header}
         for k in header:
-            if k != 'hoop':
+            if k not in ('hoop', 'overlaps'):  # (those two are applied)
                 report.add(f'zigzag document setting "{k}={header[k]}" has no project equivalent; kept in x-zigzag')
 
     summary = {
@@ -1356,12 +1400,22 @@ def zigzag_settings_for(o, report):
         if kind == 'satin':
             s['w'] = fmt(width)
     ul = o.get('underlay')
+    # An inset zigzag can say (ui=) is one shared by every layer that has one.
+    insets = {L.get('insetMm') for L in ul or [] if L.get('type') in ('edgeRun', 'centerRun', 'zigzag')}
+    plain = all(set(L) <= {'type', 'insetMm'} for L in ul or []) and len(insets) <= 1
     if ul == []:
         s['u'] = '0'
-    elif isinstance(ul, list) and kind == 'satin' and all(set(L) == {'type'} and L['type'] in SS_UNDERLAY_TO_ZZ for L in ul):
+    elif isinstance(ul, list) and plain and kind == 'satin' and all(L['type'] in SS_UNDERLAY_TO_ZZ for L in ul):
         s['ul'] = '+'.join(SS_UNDERLAY_TO_ZZ[L['type']] for L in ul)
+    elif isinstance(ul, list) and plain and kind == 'fill' and [L['type'] for L in ul] in (
+            ['edgeRun'], ['tatami'], ['edgeRun', 'tatami']):
+        s['fu'] = '+'.join({'edgeRun': 'walk', 'tatami': 'rows'}[L['type']] for L in ul)
     elif ul:
-        report.add('An underlay zigzag cannot say (a tatami layer, sizes, or layers on a fill) is not in the codes (exact in data-stitchslop)')
+        report.add('An underlay zigzag cannot say (sizes, or layers its stitch type does not take) is not in the codes '
+                   '(exact in data-stitchslop)')
+        plain = False
+    if ul and plain and insets - {None}:
+        s['ui'] = fmt(next(iter(insets)))
     if o.get('visible') is False:
         s['hide'] = '1'
     if o.get('locked'):
@@ -1414,6 +1468,12 @@ def _still_means(key, value, o, s_fresh):
         if layers is None:
             return True
         return o.get('underlay') == layers[:2] or (o.get('underlay') is None and 'ul' not in s_fresh)
+    if key == 'fu':
+        layers = _fill_underlay_layers(value)
+        now = [{'type': L['type']} for L in o.get('underlay') or []] if o.get('underlay') is not None else None
+        return layers is None or now == layers or (now is None and 'fu' not in s_fresh)
+    if key == 'ui':
+        return 'ui' in s_fresh and v is not None and v == parse_number(s_fresh['ui'])
     if key == 't':
         return hex_colour(value) == hex_colour(o.get('threadRgb'))
     if key in ('hide', 'lock', 'trimbefore'):
@@ -1471,6 +1531,8 @@ def merge_part(prev, s_fresh, o, order, default_kind, from_zigzag=True):
             continue
         if c == 'w' and had_prev:
             continue  # the width rides on stroke-width, and still does
+        if c == 'a' and from_zigzag and parse_number(v) == ZZ_FILL_ANGLE:
+            continue  # zigzag's own default: an id that never said it needn't
         if c == 'trimbefore':
             part['flags'].append('trimbefore')
         else:
@@ -1593,6 +1655,225 @@ def _same_stitching(a, b):
     return all(a.get(k) == b.get(k) for k in keys)
 
 
+# ============================================================ thread lists ===
+#
+# The threads someone actually has, so a design is sewn in spools on the shelf.
+# A thread list is JSON:
+#
+#   {"name": "Hackspace", "threads": [
+#     {"no": "1394", "drawer": "bottom", "brother": "027"},
+#     {"no": "0881", "drawer": "bottom", "hex": "#a8deeb", "note": "…"}, …]}
+#
+# A spool's colour is its `hex`, else its `brother` match's colour from the
+# chart below. Spools with neither are listed but can't be matched yet.
+
+# Brother Embroidery thread numbers, colours and names: zigzag's chart
+# (src/formats/charts.rs BROTHER_NUMBERS, from Respira's BrotherColor.json,
+# Apache-2.0, Copyright Jan-Henrik Bruhn) with the PEC palette's names.
+BROTHER_THREADS = [
+    ('001', '#f0f0f0', 'White'), ('843', '#efe3b9', 'Beige'), ('010', '#ffffb3', 'Cream Brown'),
+    ('027', '#e3f35b', 'Fresh Green'), ('542', '#a8ddc4', 'Seacrest'), ('017', '#a8deeb', 'Light Blue'),
+    ('804', '#b2afd4', 'Lavender'), ('124', '#fdd9de', 'Flesh Pink'), ('079', '#fcbbc4', 'Salmon Pink'),
+    ('399', '#d8ccc6', 'Warm Gray'), ('307', '#fee3c5', 'Linen'), ('005', '#a8a8a8', 'Silver'),
+    ('812', '#fff08d', 'Cream Yellow'), ('202', '#f0f970', 'Lemon Yellow'), ('502', '#9ed67d', 'Mint Green'),
+    ('509', '#66ba49', 'Leaf Green'), ('019', '#2584bb', 'Sky Blue'), ('612', '#915fac', 'Lilac'),
+    ('810', '#e49acb', 'Light Lilac'), ('085', '#f993bc', 'Pink'), ('086', '#f64a8a', 'Deep Rose'),
+    ('348', '#d0a660', 'Khaki'), ('817', '#878787', 'Gray'), ('126', '#feb343', 'Pumpkin'),
+    ('205', '#ffff00', 'Yellow'), ('513', '#70bc1f', 'Lime Green'), ('534', '#008777', 'Teal Green'),
+    ('420', '#095ba6', 'Electric Blue'), ('607', '#686ab0', 'Wisteria Violet'), ('620', '#913697', 'Magenta'),
+    ('807', '#f73866', 'Carmine'), ('339', '#d15400', 'Clay Brown'), ('328', '#ba9800', 'Brass'),
+    ('704', '#4f5556', 'Pewter'), ('209', '#fe9e32', 'Tangerine'), ('206', '#ffd911', 'Harvest Gold'),
+    ('515', '#2f7e20', 'Moss Green'), ('507', '#00673e', 'Emerald Green'), ('405', '#0a55a3', 'Blue'),
+    ('070', '#4b6baf', 'Cornflower Blue'), ('869', '#770176', 'Royal Purple'), ('107', '#c70156', 'Dark Fuchsia'),
+    ('030', '#fe370f', 'Vermilion'), ('330', '#7d6f00', 'Russet Brown'), ('707', '#293133', 'Dark Gray'),
+    ('214', '#e8a900', 'Deep Gold'), ('208', '#feba35', 'Orange'), ('517', '#435607', 'Dark Olive'),
+    ('415', '#134a46', 'Peacock Blue'), ('406', '#0b3d91', 'Ultramarine'), ('614', '#4e2990', 'Purple'),
+    ('613', '#6a1c8a', 'Violet'), ('333', '#b54c64', 'Amber Red'), ('800', '#ed171f', 'Red'),
+    ('337', '#d15c00', 'Reddish Brown'), ('900', '#000000', 'Black'), ('058', '#2a1301', 'Dark Brown'),
+    ('323', '#b27624', 'Light Brown'), ('519', '#132b1a', 'Olive Green'), ('808', '#003822', 'Deep Green'),
+    ('007', '#0e1f7c', 'Prussian Blue'),
+]
+BROTHER = {code: (hx, name) for code, hx, name in BROTHER_THREADS}
+
+# How far (CIEDE2000) a design colour may be from a spool and still be sewn in
+# it. Beyond this the colour is left alone and reported: no close spool.
+THREAD_MATCH_MAX_DE = 12.0
+
+
+def _lab(hx):
+    h = hx.lstrip('#')
+    rgb = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    x = (0.4124564 * lin[0] + 0.3575761 * lin[1] + 0.1804375 * lin[2]) / 0.95047
+    y = 0.2126729 * lin[0] + 0.7151522 * lin[1] + 0.0721750 * lin[2]
+    z = (0.0193339 * lin[0] + 0.1191920 * lin[1] + 0.9503041 * lin[2]) / 1.08883
+    f = lambda t: t ** (1 / 3) if t > 216 / 24389 else (24389 / 27 * t + 16) / 116
+    fx, fy, fz = f(x), f(y), f(z)
+    return 116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)
+
+
+def delta_e2000(c1, c2):
+    """CIEDE2000 between two hex colours (kL = kC = kH = 1), as zigzag uses."""
+    return delta_e2000_lab(_lab(c1), _lab(c2))
+
+
+def delta_e2000_lab(x, y):
+    (l1, a1, b1), (l2, a2, b2) = x, y
+    cm = (math.hypot(a1, b1) + math.hypot(a2, b2)) / 2
+    g = 0.5 * (1 - math.sqrt(cm ** 7 / (cm ** 7 + 25 ** 7)))
+    a1p, a2p = a1 * (1 + g), a2 * (1 + g)
+    c1p, c2p = math.hypot(a1p, b1), math.hypot(a2p, b2)
+    h = lambda b, a: 0.0 if a == 0 and b == 0 else math.degrees(math.atan2(b, a)) % 360
+    h1p, h2p = h(b1, a1p), h(b2, a2p)
+    dlp, dcp = l2 - l1, c2p - c1p
+    dh = h2p - h1p
+    if c1p * c2p == 0:
+        dh = 0
+    elif dh > 180:
+        dh -= 360
+    elif dh < -180:
+        dh += 360
+    dhp = 2 * math.sqrt(c1p * c2p) * math.sin(math.radians(dh / 2))
+    lpm, cpm = (l1 + l2) / 2, (c1p + c2p) / 2
+    if c1p * c2p == 0:
+        hpm = h1p + h2p
+    elif abs(h1p - h2p) <= 180:
+        hpm = (h1p + h2p) / 2
+    else:
+        hpm = (h1p + h2p + 360) / 2 if h1p + h2p < 360 else (h1p + h2p - 360) / 2
+    t = (1 - 0.17 * math.cos(math.radians(hpm - 30)) + 0.24 * math.cos(math.radians(2 * hpm))
+         + 0.32 * math.cos(math.radians(3 * hpm + 6)) - 0.20 * math.cos(math.radians(4 * hpm - 63)))
+    dtheta = 30 * math.exp(-(((hpm - 275) / 25) ** 2))
+    rc = 2 * math.sqrt(cpm ** 7 / (cpm ** 7 + 25 ** 7))
+    sl = 1 + 0.015 * (lpm - 50) ** 2 / math.sqrt(20 + (lpm - 50) ** 2)
+    sc, sh = 1 + 0.045 * cpm, 1 + 0.015 * cpm * t
+    rt = -math.sin(math.radians(2 * dtheta)) * rc
+    return math.sqrt((dlp / sl) ** 2 + (dcp / sc) ** 2 + (dhp / sh) ** 2 + rt * (dcp / sc) * (dhp / sh))
+
+
+CONFIDENCE = ('low', 'medium', 'high')
+
+
+def load_threads(path, min_confidence='medium'):
+    """A thread list -> (name, [spool dicts with 'hex' resolved or None]).
+    A spool may say how sure its colour is (`confidence`: high, medium or low;
+    none means high, as checked by someone). One below min_confidence keeps
+    its colour as `proposedHex` but isn't matched (`hex` None, `unconfirmed`)."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except ValueError as e:
+        raise ConvertError(f'The thread list {path} is not valid JSON: {e}.') from e
+    threads = data.get('threads') if isinstance(data, dict) else None
+    if not isinstance(threads, list):
+        raise ConvertError(f'The thread list {path} has no "threads" list.')
+    out = []
+    for t in threads:
+        if not isinstance(t, dict) or not t.get('no'):
+            raise ConvertError(f'Every thread in {path} needs a "no" (its colour number on the spool).')
+        s = dict(t)
+        s['no'] = str(s['no'])
+        hx = hex_colour(s.get('hex'))
+        if hx is None and s.get('brother'):
+            b = BROTHER.get(str(s['brother']).zfill(3))
+            if b is None:
+                raise ConvertError(f'Thread {s["no"]}: Brother {s["brother"]} is not in the Brother chart.')
+            hx = b[0]
+            s['brotherName'] = b[1]
+        conf = str(s.get('confidence') or 'high').lower()
+        if conf not in CONFIDENCE:
+            raise ConvertError(f'Thread {s["no"]}: confidence "{conf}" is not high, medium or low.')
+        if hx and CONFIDENCE.index(conf) < CONFIDENCE.index(min_confidence):
+            s['proposedHex'], hx, s['unconfirmed'] = hx, None, True
+        s['hex'] = hx
+        out.append(s)
+    return data.get('name') or os.path.basename(path), out
+
+
+def nearest_thread(hx, threads):
+    """(spool, ΔE) of the spool nearest a colour, among those with a colour."""
+    best = None
+    for t in threads:
+        if t['hex']:
+            d = delta_e2000(hx, t['hex'])
+            if best is None or d < best[1]:
+                best = (t, d)
+    return best
+
+
+def _object_colours(o):
+    """Every colour an object sews: its thread, and its gradient's stops."""
+    out = [o.get('threadRgb')]
+    for stop in ((o.get('params') or {}).get('gradient') or {}).get('stops') or []:
+        out.append(stop.get('rgb'))
+    return [hex_colour(c) for c in out if hex_colour(c)]
+
+
+def match_threads(objects, threads, max_de=THREAD_MATCH_MAX_DE, apply=False):
+    """Each design colour -> the nearest spool. With apply, colours within
+    max_de become that spool's colour (thread and gradient stops alike), and
+    the object notes which spool in `x-thread`. Returns the report rows."""
+    usage = {}
+    for o in objects:
+        for c in _object_colours(o):
+            usage[c] = usage.get(c, 0) + 1
+    rows = []
+    mapping = {}
+    for c, n in sorted(usage.items(), key=lambda kv: -kv[1]):
+        best = nearest_thread(c, threads)
+        row = {'colour': c, 'objects': n}
+        if best:
+            t, d = best
+            row.update({'no': t['no'], 'drawer': t.get('drawer'), 'threadHex': t['hex'], 'deltaE': round(d, 1),
+                        'close': d <= max_de})
+            if d <= max_de:
+                mapping[c] = t
+        rows.append(row)
+    if apply:
+        for o in objects:
+            used = []
+            c = hex_colour(o.get('threadRgb'))
+            if c in mapping:
+                o['threadRgb'] = mapping[c]['hex']
+                used.append(mapping[c]['no'])
+            for stop in ((o.get('params') or {}).get('gradient') or {}).get('stops') or []:
+                c = hex_colour(stop.get('rgb'))
+                if c in mapping:
+                    stop['rgb'] = mapping[c]['hex']
+                    used.append(mapping[c]['no'])
+            if used:
+                o['x-thread'] = {'no': list(dict.fromkeys(used))}
+    return rows
+
+
+def thread_summary(name, threads, rows=None, max_de=THREAD_MATCH_MAX_DE):
+    out = {'threadList': name, 'spools': len(threads),
+           'withoutColour': [t['no'] for t in threads if not t['hex'] and not t.get('unconfirmed')],
+           'unconfirmed': [t['no'] for t in threads if t.get('unconfirmed')]}
+    if rows is not None:
+        out['colours'] = rows
+        far = [r['colour'] for r in rows if not r.get('close')]
+        out['noCloseSpool'] = far
+        out['spoolsUsed'] = sorted({r['no'] for r in rows if r.get('close')})
+        out['maxDeltaE'] = max_de
+    return out
+
+
+def _thread_warnings(report, rows, threads, max_de):
+    missing = [t['no'] for t in threads if not t['hex'] and not t.get('unconfirmed')]
+    unsure = [t['no'] for t in threads if t.get('unconfirmed')]
+    if unsure:
+        report.add(f'{len(unsure)} spools have only a guessed colour (below --min-confidence), so nothing was matched '
+                   f'to them until someone confirms them: {", ".join(unsure)}')
+    if missing:
+        report.add(f'{len(missing)} spools in the thread list have no colour yet (give each a "brother" match or a "hex"), '
+                   f'so nothing was matched to them: {", ".join(missing)}')
+    for r in rows:
+        if not r.get('close'):
+            near = f'; nearest is {r["no"]} (deltaE {r["deltaE"]})' if r.get('no') else ''
+            report.add(f'No spool within deltaE {max_de:g} of {r["colour"]} ({r["objects"]} objects){near}: left as it is')
+
+
 # ===================================================================== CLI ===
 
 def _write(path, text, overwrite):
@@ -1651,6 +1932,18 @@ def main(argv=None):
     b.add_argument('--overwrite', action='store_true')
     c = sub.add_parser('inspect', help='list the zigzag codes and kinds in an SVG, without converting')
     c.add_argument('svg')
+    t = sub.add_parser('threads', help='which spool of a thread list each colour of a design would sew in (changes nothing)')
+    t.add_argument('list', help='the thread list (JSON)')
+    t.add_argument('design', nargs='?', help='an SVG or .stitchslop; without one, the list itself is checked')
+    for p in (a, b, t):
+        if p is not t:
+            p.add_argument('--threads', metavar='LIST', help='sew in the spools of this thread list (JSON): each colour '
+                           'becomes its nearest spool, unless none is within --max-delta-e')
+        p.add_argument('--min-confidence', choices=CONFIDENCE, default='medium',
+                       help='use only spools whose colour is at least this sure (default medium; spools without '
+                            'a confidence count as high)')
+        p.add_argument('--max-delta-e', type=float, default=THREAD_MATCH_MAX_DE,
+                       help=f'how far (CIEDE2000) a colour may be from its spool (default {THREAD_MATCH_MAX_DE:g})')
     args = ap.parse_args(argv)
 
     try:
@@ -1658,6 +1951,11 @@ def main(argv=None):
             with open(args.svg, encoding='utf-8') as f:
                 text = f.read()
             project, summary, report = svg_to_project(text, title=args.title, place=args.place, source_name=args.svg)
+            if args.threads:
+                name, threads = load_threads(args.threads, args.min_confidence)
+                rows = match_threads(project['objects'], threads, args.max_delta_e, apply=True)
+                _thread_warnings(report, rows, threads, args.max_delta_e)
+                summary['threads'] = thread_summary(name, threads, rows, args.max_delta_e)
             out = args.out or _default_out(args.svg, '.stitchslop')
             _write(out, json.dumps(project, separators=(',', ':')), args.overwrite)
             result = {'ok': True, 'wrote': os.path.abspath(out), **summary, 'warnings': report.lines()}
@@ -1667,10 +1965,34 @@ def main(argv=None):
                     project = json.load(f)
                 except ValueError as e:
                     raise ConvertError(f'This project file is not valid JSON: {e}.') from e
+            thread_rows = None
+            if args.threads:
+                name, threads = load_threads(args.threads, args.min_confidence)
+                thread_rows = match_threads(project.get('objects') or [], threads, args.max_delta_e, apply=True)
             text, summary, report = project_to_svg(project, stash=not args.no_stash)
+            if args.threads:
+                _thread_warnings(report, thread_rows, threads, args.max_delta_e)
+                summary['threads'] = thread_summary(name, threads, thread_rows, args.max_delta_e)
             out = args.out or _default_out(args.project, '.svg')
             _write(out, text, args.overwrite)
             result = {'ok': True, 'wrote': os.path.abspath(out), **summary, 'warnings': report.lines()}
+        elif args.cmd == 'threads':
+            name, threads = load_threads(args.list, args.min_confidence)
+            rows = None
+            if args.design:
+                with open(args.design, encoding='utf-8') as f:
+                    text = f.read()
+                if args.design.lower().endswith('.svg'):
+                    objects = svg_to_project(text, source_name=args.design)[0]['objects']
+                else:
+                    try:
+                        objects = json.loads(text).get('objects') or []
+                    except ValueError as e:
+                        raise ConvertError(f'This project file is not valid JSON: {e}.') from e
+                rows = match_threads(objects, threads, args.max_delta_e)
+            result = {'ok': True, **thread_summary(name, threads, rows, args.max_delta_e),
+                      'resolved': [{k: s.get(k) for k in ('no', 'drawer', 'hex', 'brother', 'brotherName', 'note')
+                                    if s.get(k) is not None} for s in threads]}
         else:
             result = _inspect(args.svg)
     except (OSError, ConvertError, ET.ParseError) as e:
